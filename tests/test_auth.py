@@ -9,8 +9,8 @@ PUBLIC = {'main.login', 'main.robots', 'static'}
 
 def _all_routes(app):
     for rule in app.url_map.iter_rules():
-        if rule.endpoint in PUBLIC:
-            continue
+        if rule.endpoint in PUBLIC or rule.endpoint.startswith('readonly_api.'):
+            continue   # the read-only API has its own credential (tests/test_readonly_api.py)
         path = rule.rule
         for arg in rule.arguments:
             path = path.replace(f'<int:{arg}>', '1').replace(f'<{arg}>', 'a' * 32)

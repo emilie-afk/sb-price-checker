@@ -31,6 +31,11 @@ def create_app():
     from .routes import bp
     app.register_blueprint(bp)
 
+    # Read-only API for the management dashboard: its own bearer credential, GET only (readonly_api.py).
+    from .readonly_api import bp as readonly_bp
+    app.register_blueprint(readonly_bp)
+    csrf.exempt(readonly_bp)
+
     from . import security
 
     app.jinja_env.filters['safe_url'] = security.safe_url
@@ -38,6 +43,9 @@ def create_app():
     @app.before_request
     def require_login():
         if request.endpoint in security.PUBLIC_ENDPOINTS:
+            return None
+        # The read-only API authenticates every request with its own credential (never a session).
+        if request.blueprint == 'readonly_api' or request.path == '/api/readonly/v1' or request.path.startswith('/api/readonly/v1/'):
             return None
         if security.session_is_valid():
             return None

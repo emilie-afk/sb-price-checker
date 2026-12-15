@@ -17,7 +17,8 @@ def _pid(app, ext='sb-4'):
 def test_every_state_changing_route_requires_csrf(app, auth_client):
     posts = [r.rule.replace('<int:product_id>', '1').replace('<int:match_id>', '1')
                    .replace('<source>', 'planet_desert')
-             for r in app.url_map.iter_rules() if 'POST' in r.methods and r.endpoint != 'main.login']
+             for r in app.url_map.iter_rules() if 'POST' in r.methods and r.endpoint != 'main.login'
+             and not r.endpoint.startswith('readonly_api.')]   # read-only API: refuses every write with 405 (test_readonly_api.py)
     assert len(posts) >= 10
     for path in posts:
         r = auth_client.post(path, json={}, headers={'X-Requested-With': 'fetch'})

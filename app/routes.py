@@ -110,18 +110,11 @@ def logout():
     return redirect(url_for('main.login'))
 
 
-@bp.route('/')
-def dashboard():
-    db = get_db()
-
-    sb_count = db.execute('SELECT COUNT(*) as cnt FROM sb_products WHERE tracked=1').fetchone()[0]
-    sb_synced = db.execute("SELECT MAX(synced_at) FROM sb_products WHERE synced_at IS NOT NULL").fetchone()[0]
-    products_count = db.execute('SELECT COUNT(*) as cnt FROM competitor_products').fetchone()[0]
-    variants_count = db.execute('SELECT COUNT(*) as cnt FROM competitor_variants').fetchone()[0]
-
-    matches_pending = db.execute("SELECT COUNT(*) as cnt FROM matches WHERE status='pending'").fetchone()[0]
-    matches_accepted = db.execute("SELECT COUNT(*) as cnt FROM matches WHERE status='accepted'").fetchone()[0]
-
+# --------------------------------------------------------------------------- #
+# Shared readers (used by the pages and by the read-only API in readonly_api.py) #
+# --------------------------------------------------------------------------- #
+def market_position_counts(db):
+    """(below, above, near) product counts by the min-based position rule used on the products page."""
     # Count products by the same min-based position rule used on the products page:
     # any competitor cheaper → SB Pricier; all more expensive → SB Cheaper
     _pos_query = '''
@@ -139,9 +132,96 @@ def dashboard():
         ) sub
     '''
     _pos = db.execute(_pos_query).fetchone()
-    below = _pos[0] or 0
-    above = _pos[1] or 0
-    near  = _pos[2] or 0
+    return (_pos[0] or 0, _pos[1] or 0, _pos[2] or 0)
+
+
+def product_position_rows(db, position=None):
+    """Tracked, in-stock, comparable products with accepted-match count, position and minimum difference."""
+    # Position rule: if ANY competitor is cheaper (min diff < -10%) → SB Pricier.
+    # Only "SB Cheaper" if every competitor with data charges more (min diff > 10%).
+    _pos_case = """
+        CASE
+          WHEN MIN(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) < -10 THEN 'below_market'
+          WHEN MAX(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) > 10  THEN 'above_market'
+          WHEN COUNT(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) > 0 THEN 'near_market'
+          ELSE NULL
+        END
+    """
+    base_query = f'''
+        SELECT p.id, p.title, p.product_type, p.price_min, p.price_max,
+               COUNT(CASE WHEN m.status='accepted' THEN 1 END) as accepted,
+               {_pos_case} as position,
+               MIN(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) as min_diff
+        FROM sb_products p
+        LEFT JOIN matches m ON m.sb_product_id = p.id
+        WHERE p.tracked=1
+          AND COALESCE(p.in_stock, 1) = 1   -- hide fully sold-out products
+        GROUP BY p.id
+    '''
+    if position:
+        rows = db.execute(
+            base_query + f" HAVING ({_pos_case}) = %s"
+                       + " ORDER BY MIN(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) ASC",
+            (position,)
+        ).fetchall()
+    else:
+        rows = db.execute(base_query + ' ORDER BY p.title ASC').fetchall()
+
+    # Drop arrangements, gift sets, bundles and non-plant items — they have no
+    # comparable competitor product, so showing a price position is misleading.
+    from .matcher import is_comparable_plant
+    return [r for r in rows if is_comparable_plant(r[1], r[2])]
+
+
+def per_competitor_diffs(db):
+    """product_id -> {source: average difference %} and product_id -> {source: same-size match?}."""
+    # Per-competitor avg diff: product_id -> {source_key: avg_diff}
+    # Also track whether any of those matches was an exact same-size comparison,
+    # so the table can mark entry-price rows as approximate.
+    # When a competitor lists the same plant more than once (e.g. a regular and
+    # a '[large]' listing), averaging them is misleading. Prefer same-size
+    # ('exact') matches and ignore the approximate ones whenever both exist.
+    source_diffs_rows = db.execute('''
+        WITH ranked AS (
+            SELECT m.sb_product_id, cp.source, m.price_diff_pct, m.relationship,
+                   MAX(CASE WHEN m.relationship='exact' THEN 1 ELSE 0 END)
+                     OVER (PARTITION BY m.sb_product_id, cp.source) AS src_has_exact
+            FROM matches m
+            JOIN competitor_variants cv ON cv.id = m.competitor_variant_id
+            JOIN competitor_products cp ON cp.id = cv.product_id
+            JOIN sb_products p ON p.id = m.sb_product_id
+            WHERE m.status='accepted' AND m.price_diff_pct IS NOT NULL
+              AND COALESCE(p.in_stock, 1) = 1
+        )
+        SELECT sb_product_id, source, AVG(price_diff_pct) as avg_diff,
+               MAX(src_has_exact) as has_exact
+        FROM ranked
+        WHERE src_has_exact = 0 OR relationship = 'exact'
+        GROUP BY sb_product_id, source
+    ''').fetchall()
+
+    source_diffs = {}    # product_id -> {source_key: diff}
+    source_exact = {}    # product_id -> {source_key: bool}
+    for r in source_diffs_rows:
+        pid, src, diff, has_exact = r[0], r[1], r[2], r[3]
+        source_diffs.setdefault(pid, {})[src] = diff
+        source_exact.setdefault(pid, {})[src] = bool(has_exact)
+    return source_diffs, source_exact
+
+
+@bp.route('/')
+def dashboard():
+    db = get_db()
+
+    sb_count = db.execute('SELECT COUNT(*) as cnt FROM sb_products WHERE tracked=1').fetchone()[0]
+    sb_synced = db.execute("SELECT MAX(synced_at) FROM sb_products WHERE synced_at IS NOT NULL").fetchone()[0]
+    products_count = db.execute('SELECT COUNT(*) as cnt FROM competitor_products').fetchone()[0]
+    variants_count = db.execute('SELECT COUNT(*) as cnt FROM competitor_variants').fetchone()[0]
+
+    matches_pending = db.execute("SELECT COUNT(*) as cnt FROM matches WHERE status='pending'").fetchone()[0]
+    matches_accepted = db.execute("SELECT COUNT(*) as cnt FROM matches WHERE status='accepted'").fetchone()[0]
+
+    below, above, near = market_position_counts(db)
 
     by_source = db.execute('''
         SELECT source, COUNT(*) as products FROM competitor_products GROUP BY source
@@ -224,40 +304,7 @@ def products():
     db = get_db()
     position = _position_arg()  # below_market, above_market, near_market or None
 
-    # Position rule: if ANY competitor is cheaper (min diff < -10%) → SB Pricier.
-    # Only "SB Cheaper" if every competitor with data charges more (min diff > 10%).
-    _pos_case = """
-        CASE
-          WHEN MIN(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) < -10 THEN 'below_market'
-          WHEN MAX(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) > 10  THEN 'above_market'
-          WHEN COUNT(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) > 0 THEN 'near_market'
-          ELSE NULL
-        END
-    """
-    base_query = f'''
-        SELECT p.id, p.title, p.product_type, p.price_min, p.price_max,
-               COUNT(CASE WHEN m.status='accepted' THEN 1 END) as accepted,
-               {_pos_case} as position,
-               MIN(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) as min_diff
-        FROM sb_products p
-        LEFT JOIN matches m ON m.sb_product_id = p.id
-        WHERE p.tracked=1
-          AND COALESCE(p.in_stock, 1) = 1   -- hide fully sold-out products
-        GROUP BY p.id
-    '''
-    if position:
-        rows = db.execute(
-            base_query + f" HAVING ({_pos_case}) = %s"
-                       + " ORDER BY MIN(CASE WHEN m.status='accepted' THEN m.price_diff_pct END) ASC",
-            (position,)
-        ).fetchall()
-    else:
-        rows = db.execute(base_query + ' ORDER BY p.title ASC').fetchall()
-
-    # Drop arrangements, gift sets, bundles and non-plant items — they have no
-    # comparable competitor product, so showing a price position is misleading.
-    from .matcher import is_comparable_plant
-    rows = [r for r in rows if is_comparable_plant(r[1], r[2])]
+    rows = product_position_rows(db, position)
 
     # Fixed competitor display order and labels
     source_labels = {
@@ -278,37 +325,7 @@ def products():
     ).fetchall()}
     competitors = [(src, source_labels[src]) for src in competitor_order if src in active_sources]
 
-    # Per-competitor avg diff: product_id -> {source_key: avg_diff}
-    # Also track whether any of those matches was an exact same-size comparison,
-    # so the table can mark entry-price rows as approximate.
-    # When a competitor lists the same plant more than once (e.g. a regular and
-    # a '[large]' listing), averaging them is misleading. Prefer same-size
-    # ('exact') matches and ignore the approximate ones whenever both exist.
-    source_diffs_rows = db.execute('''
-        WITH ranked AS (
-            SELECT m.sb_product_id, cp.source, m.price_diff_pct, m.relationship,
-                   MAX(CASE WHEN m.relationship='exact' THEN 1 ELSE 0 END)
-                     OVER (PARTITION BY m.sb_product_id, cp.source) AS src_has_exact
-            FROM matches m
-            JOIN competitor_variants cv ON cv.id = m.competitor_variant_id
-            JOIN competitor_products cp ON cp.id = cv.product_id
-            JOIN sb_products p ON p.id = m.sb_product_id
-            WHERE m.status='accepted' AND m.price_diff_pct IS NOT NULL
-              AND COALESCE(p.in_stock, 1) = 1
-        )
-        SELECT sb_product_id, source, AVG(price_diff_pct) as avg_diff,
-               MAX(src_has_exact) as has_exact
-        FROM ranked
-        WHERE src_has_exact = 0 OR relationship = 'exact'
-        GROUP BY sb_product_id, source
-    ''').fetchall()
-
-    source_diffs = {}    # product_id -> {source_key: diff}
-    source_exact = {}    # product_id -> {source_key: bool}
-    for r in source_diffs_rows:
-        pid, src, diff, has_exact = r[0], r[1], r[2], r[3]
-        source_diffs.setdefault(pid, {})[src] = diff
-        source_exact.setdefault(pid, {})[src] = bool(has_exact)
+    source_diffs, source_exact = per_competitor_diffs(db)
 
     return render_template('products.html', products=rows, position_filter=position,
                            competitors=competitors, source_diffs=source_diffs,
